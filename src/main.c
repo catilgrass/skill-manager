@@ -76,6 +76,7 @@ typedef struct {
 
 typedef struct {
         const wchar_t *message;
+        const wchar_t *ok_label;
 } MessageDialogState;
 
 typedef union {
@@ -742,7 +743,7 @@ static void build_dialog_template(BYTE *buf, DWORD style, DWORD exstyle, short c
 
 static void open_folder(HWND owner, const wchar_t *folder);
 
-static INT_PTR CALLBACK ConflictDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+static INT_PTR CALLBACK MessageDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
         case WM_INITDIALOG: {
                 MessageDialogState *st = (MessageDialogState *)lp;
@@ -752,29 +753,31 @@ static INT_PTR CALLBACK ConflictDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp
                 int pad = S(12);
                 int gap = S(8);
                 int btnH = S(26);
-                int openW = S(100);
-                int cancelW = S(80);
+                int okW = S(104);
+                int cancelW = S(84);
                 int btnY = rc.bottom - pad - btnH;
                 int textH = btnY - gap - pad;
                 if (textH < S(18)) {
                         textH = S(18);
                 }
-                HWND text = CreateWindowExW(0, L"STATIC", st && st->message ? st->message : L"",
-                                            WS_CHILD | WS_VISIBLE | SS_LEFT, pad, pad,
-                                            rc.right - 2 * pad, textH, dlg,
+                const wchar_t *ok_label = st && st->ok_label ? st->ok_label : L"OK";
+                const wchar_t *message = st && st->message ? st->message : L"";
+                HWND text = CreateWindowExW(0, L"STATIC", message, WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                            pad, pad, rc.right - 2 * pad, textH, dlg,
                                             (HMENU)(INT_PTR)IDC_CONFLICT_TEXT, g_inst, NULL);
                 set_font(text);
                 int cancelX = rc.right - pad - cancelW;
-                HWND cancel = CreateWindowExW(
-                        0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                        cancelX, btnY, cancelW, btnH, dlg, (HMENU)(INT_PTR)IDCANCEL, g_inst, NULL);
-                HWND open = CreateWindowExW(0, L"BUTTON", L"Open folder",
-                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                            cancelX - gap - openW, btnY, openW, btnH, dlg,
-                                            (HMENU)(INT_PTR)IDOK, g_inst, NULL);
+                HWND cancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
+                                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                                              cancelX, btnY, cancelW, btnH, dlg,
+                                              (HMENU)(INT_PTR)IDCANCEL, g_inst, NULL);
+                HWND ok = CreateWindowExW(0, L"BUTTON", ok_label,
+                                          WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                          cancelX - gap - okW, btnY, okW, btnH, dlg,
+                                          (HMENU)(INT_PTR)IDOK, g_inst, NULL);
                 set_font(cancel);
-                set_font(open);
-                SetFocus(open);
+                set_font(ok);
+                SetFocus(cancel);
                 return FALSE;
         }
         case WM_COMMAND:
@@ -802,11 +805,25 @@ static void show_conflict(HWND owner, const wchar_t *message, const wchar_t *fol
                               WS_EX_DLGMODALFRAME, 300, 80, APP_TITLE);
         MessageDialogState st;
         st.message = message;
+        st.ok_label = L"Open folder";
         INT_PTR result = DialogBoxIndirectParamW(g_inst, (LPCDLGTEMPLATEW)tpl.bytes, owner,
-                                                 ConflictDlgProc, (LPARAM)&st);
+                                                 MessageDlgProc, (LPARAM)&st);
         if (result == IDOK) {
                 open_folder(owner, folder);
         }
+}
+
+static BOOL confirm_discard(HWND owner) {
+        DialogTemplateBuffer tpl;
+        build_dialog_template(tpl.bytes,
+                              WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER,
+                              WS_EX_DLGMODALFRAME, 260, 70, APP_TITLE);
+        MessageDialogState st;
+        st.message = L"Discard pending changes?";
+        st.ok_label = L"Discard";
+        INT_PTR result = DialogBoxIndirectParamW(g_inst, (LPCDLGTEMPLATEW)tpl.bytes, owner,
+                                                 MessageDlgProc, (LPARAM)&st);
+        return result == IDOK;
 }
 
 static INT_PTR CALLBACK EditDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1772,6 +1789,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 break;
         }
+        case WM_CLOSE:
+                if (has_pending() && !confirm_discard(hwnd)) {
+                        return 0;
+                }
+                DestroyWindow(hwnd);
+                return 0;
         case WM_DESTROY:
                 PostQuitMessage(0);
                 return 0;

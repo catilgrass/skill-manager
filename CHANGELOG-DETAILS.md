@@ -1,5 +1,11 @@
 # 0.2.0 (Unreleased)
 
+## Bugfix
+
+### 1. [`src`] [`main`] Confirm closing with pending changes
+
+Closing the window while switches, renames or description edits are pending now asks whether to discard them instead of dropping the pending changes silently.
+
 ## Feature
 
 ### 1. [`src`] [`main`] Show and edit skill descriptions
