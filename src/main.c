@@ -1755,8 +1755,8 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
         case WM_GETMINMAXINFO: {
                 MINMAXINFO *mmi = (MINMAXINFO *)lp;
-                mmi->ptMinTrackSize.x = S(420);
-                mmi->ptMinTrackSize.y = S(460);
+                mmi->ptMinTrackSize.x = S(320);
+                mmi->ptMinTrackSize.y = S(300);
                 return 0;
         }
         case WM_MEASUREITEM: {
@@ -1851,8 +1851,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
         RECT rc;
         rc.left = 0;
         rc.top = 0;
-        rc.right = S(480);
-        rc.bottom = S(600);
+        rc.right = S(400);
+        rc.bottom = S(450);
         AdjustWindowRectEx(&rc, style, FALSE, 0);
         HWND hwnd = CreateWindowExW(0, WINDOW_CLASS, APP_TITLE, style, CW_USEDEFAULT, CW_USEDEFAULT,
                                     rc.right - rc.left, rc.bottom - rc.top, NULL, NULL, inst, NULL);

@@ -6,6 +6,12 @@
 
 Closing the window while switches, renames or description edits are pending now asks whether to discard them instead of dropping the pending changes silently.
 
+## Optimized
+
+### 1. [`src`] [`main`] Use a 400x450 default window size
+
+The main window opens at 400x450 and can be resized down to 320x300.
+
 ## Feature
 
 ### 1. [`src`] [`main`] Show and edit skill descriptions
