@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+    Id="*"
+    Name="Skills Manager"
+    Language="1033"
+    Version="$(var.Version)"
+    Manufacturer="CatilGrass"
+    UpgradeCode="8E2F4D1A-6B0C-4E6F-9C38-2A7D5B1E9F44">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" Platform="x64" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLFOLDER" Name="Skill Manager" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="SkillManagerExe" Guid="5A9FCC3D-19FF-478B-B4B7-721767836676" Win64="yes">
+        <File Id="SkillManagerExe" Source="$(var.ExePath)" />
+        <Shortcut
+          Id="SkillManagerShortcut"
+          Directory="ProgramMenuFolder"
+          Name="Skill Manager"
+          Description="Skills Manager"
+          Target="[#SkillManagerExe]"
+          WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\Skill Manager"
+          Name="Installed"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+    <Feature Id="MainFeature" Title="Skills Manager" Level="1">
+      <ComponentRef Id="SkillManagerExe" />
+    </Feature>
+  </Product>
+</Wix>

@@ -1,0 +1,106 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Read version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw -Encoding UTF8 version.txt).Trim()
+          if (-not $version) { throw 'version.txt is empty' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Cache WiX
+        id: cache-wix
+        uses: actions/cache@v6.1.0
+        with:
+          path: ${{ runner.temp }}/wix
+          key: wix-3.14.1-windows
+
+      - name: Download WiX
+        if: steps.cache-wix.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'wix.zip'
+          Invoke-WebRequest -Uri 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip' -OutFile $zip
+          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'wix') -Force
+
+      - name: Cache build
+        id: cache-build
+        uses: actions/cache@v6.1.0
+        with:
+          path: build
+          key: build-${{ runner.os }}-x64-${{ hashFiles('src/**', 'version.txt', '.github/workflows/build.yml') }}
+
+      - name: Set up MSVC
+        if: steps.cache-build.outputs.cache-hit != 'true'
+        uses: ilammy/msvc-dev-cmd@v1.13.0
+        with:
+          arch: x64
+
+      - name: Build exe
+        if: steps.cache-build.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          if not exist build mkdir build
+          cl /nologo /std:c11 /utf-8 /W4 /O2 /MT src\main.c /Fe:build\SkillManager.exe /Fo:build\ /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:src\app.manifest user32.lib gdi32.lib shell32.lib comctl32.lib uxtheme.lib
+
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          $wix = Join-Path $env:RUNNER_TEMP 'wix'
+          $exe = (Resolve-Path 'build\SkillManager.exe').Path
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & (Join-Path $wix 'candle.exe') -nologo -arch x64 "-dVersion=${{ steps.version.outputs.version }}" "-dExePath=$exe" -out build\SkillManager.wixobj installer\SkillManager.wxs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $wix 'light.exe') -nologo -sice:ICE91 -out dist\SkillManager.msi build\SkillManager.wixobj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: SkillManager-msi
+          path: dist/SkillManager.msi
+
+      - name: Check tag version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = "${{ steps.version.outputs.version }}"
+          if ($tag -ne $version -and $tag -ne "v$version") {
+            throw "tag $tag does not match version.txt $version"
+          }
+
+      - name: Write release notes
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          python scripts/release_notes.py --version "${{ steps.version.outputs.version }}" --tag "${{ github.ref_name }}" --output release-notes.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" dist/SkillManager.msi --title "Release ${{ steps.version.outputs.version }}" --notes-file release-notes.md --verify-tag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
