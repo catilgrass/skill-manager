@@ -1,3 +1,11 @@
+# 0.2.0 (Unreleased)
+
+## Feature
+
+### 1. [`src`] [`main`] Show and edit skill descriptions
+
+Each list row shows the description from the skill's `SKILL.md` on a second line, clipped to one line and shown as `No description` when missing. The edit dialog changes both the folder name and the description; a description edit is written to the staged `SKILL.md` copy before the folder is applied.
+
 # 0.1.0 (2026-12-17)
 
 ## Feature

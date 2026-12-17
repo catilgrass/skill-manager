@@ -34,13 +34,16 @@
 #define IDC_BTN_REFRESH 103
 #define IDC_BTN_CANCEL 104
 #define IDC_BTN_APPLY 105
-#define IDC_RENAME_EDIT 201
+#define IDC_EDIT_NAME 203
+#define IDC_EDIT_DESC 204
 #define IDC_CONFLICT_TEXT 202
 
 #define NAME_CAP 256
 #define PATH_CAP 1024
-#define ITEM_HEIGHT 22
+#define DESC_CAP 4096
+#define ITEM_HEIGHT 40
 #define DIALOG_TEMPLATE_SIZE 512
+#define SKILL_MD_NAME L"SKILL.md"
 
 #ifndef BP_CHECKBOX
 #define BP_CHECKBOX 3
@@ -58,15 +61,18 @@
 typedef struct {
         wchar_t disk_name[NAME_CAP];
         wchar_t name[NAME_CAP];
+        wchar_t disk_desc[DESC_CAP];
+        wchar_t desc[DESC_CAP];
         int disk_side;
         int ui_side;
 } Skill;
 
 typedef struct {
-        wchar_t *buf;
-        size_t cap;
-        const wchar_t *initial;
-} RenameDialogState;
+        wchar_t *name;
+        size_t name_cap;
+        wchar_t *desc;
+        size_t desc_cap;
+} EditDialogState;
 
 typedef struct {
         const wchar_t *message;
@@ -128,6 +134,578 @@ static BOOL path_is_dir(const wchar_t *path) {
 }
 
 static BOOL path_same(const wchar_t *a, const wchar_t *b) { return ci_same(a, b); }
+
+typedef struct {
+        size_t content_start;
+        size_t close_start;
+        BOOL found;
+} Frontmatter;
+
+typedef struct {
+        size_t line_start;
+        size_t line_end;
+        size_t value_start;
+        size_t span_end;
+        BOOL has_desc;
+} DescLocation;
+
+static DWORD read_all_bytes(const wchar_t *path, BYTE **out_data, DWORD *out_len) {
+        HANDLE file = CreateFileW(path, GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE) {
+                return GetLastError();
+        }
+        LARGE_INTEGER size;
+        if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 ||
+            size.QuadPart > (LONGLONG)1024 * 1024) {
+                DWORD err = GetLastError();
+                CloseHandle(file);
+                return err ? err : ERROR_BUFFER_OVERFLOW;
+        }
+        DWORD len = (DWORD)size.QuadPart;
+        BYTE *data = (BYTE *)malloc((size_t)len + 1);
+        if (!data) {
+                CloseHandle(file);
+                return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        DWORD got = 0;
+        BOOL ok = ReadFile(file, data, len, &got, NULL) && got == len;
+        DWORD err = ok ? 0 : GetLastError();
+        CloseHandle(file);
+        if (!ok) {
+                free(data);
+                return err ? err : ERROR_READ_FAULT;
+        }
+        data[len] = 0;
+        *out_data = data;
+        *out_len = len;
+        return 0;
+}
+
+static wchar_t *utf8_to_wide(const BYTE *data, size_t len) {
+        if (len > 0x7FFFFFFF) {
+                return NULL;
+        }
+        int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)data, (int)len,
+                                        NULL, 0);
+        if (chars <= 0) {
+                chars = MultiByteToWideChar(CP_UTF8, 0, (const char *)data, (int)len, NULL, 0);
+        }
+        if (chars <= 0) {
+                return NULL;
+        }
+        wchar_t *out = (wchar_t *)malloc(((size_t)chars + 1) * sizeof(wchar_t));
+        if (!out) {
+                return NULL;
+        }
+        MultiByteToWideChar(CP_UTF8, 0, (const char *)data, (int)len, out, chars);
+        out[chars] = 0;
+        return out;
+}
+
+static char *wide_to_utf8(const wchar_t *text, size_t *out_len) {
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, text, -1, NULL, 0, NULL, NULL);
+        if (bytes <= 0) {
+                return NULL;
+        }
+        char *out = (char *)malloc((size_t)bytes);
+        if (!out) {
+                return NULL;
+        }
+        WideCharToMultiByte(CP_UTF8, 0, text, -1, out, bytes, NULL, NULL);
+        if (out_len) {
+                *out_len = (size_t)bytes - 1;
+        }
+        return out;
+}
+
+static void scan_line(const BYTE *data, size_t len, size_t pos, size_t *line_end, size_t *next) {
+        size_t i = pos;
+        while (i < len && data[i] != '\r' && data[i] != '\n') {
+                i++;
+        }
+        *line_end = i;
+        size_t n = i;
+        if (n < len && data[n] == '\r') {
+                n++;
+        }
+        if (n < len && data[n] == '\n') {
+                n++;
+        }
+        *next = n;
+}
+
+static BOOL line_is_fence(const BYTE *data, size_t start, size_t end) {
+        while (end > start && (data[end - 1] == ' ' || data[end - 1] == '\t')) {
+                end--;
+        }
+        return end - start == 3 && data[start] == '-' && data[start + 1] == '-' &&
+               data[start + 2] == '-';
+}
+
+static BOOL find_frontmatter(const BYTE *data, size_t len, Frontmatter *fm) {
+        ZeroMemory(fm, sizeof(*fm));
+        size_t pos = 0;
+        if (len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) {
+                pos = 3;
+        }
+        size_t start = pos;
+        size_t end = 0;
+        size_t next = 0;
+        scan_line(data, len, pos, &end, &next);
+        if (!line_is_fence(data, start, end)) {
+                return FALSE;
+        }
+        fm->content_start = next;
+        pos = next;
+        while (pos < len) {
+                start = pos;
+                scan_line(data, len, pos, &end, &next);
+                if (line_is_fence(data, start, end)) {
+                        fm->found = TRUE;
+                        fm->close_start = start;
+                        return TRUE;
+                }
+                if (next <= pos) {
+                        break;
+                }
+                pos = next;
+        }
+        return FALSE;
+}
+
+static BOOL find_description(const BYTE *data, size_t len, const Frontmatter *fm,
+                             DescLocation *loc) {
+        ZeroMemory(loc, sizeof(*loc));
+        const char *key = "description:";
+        size_t key_len = strlen(key);
+        size_t pos = fm->content_start;
+        while (pos < fm->close_start) {
+                size_t start = pos;
+                size_t end = 0;
+                size_t next = 0;
+                scan_line(data, len, pos, &end, &next);
+                size_t q = start;
+                while (q < end && (data[q] == ' ' || data[q] == '\t')) {
+                        q++;
+                }
+                if (end - q >= key_len && memcmp(data + q, key, key_len) == 0 &&
+                    (q + key_len == end || data[q + key_len] == ' ' || data[q + key_len] == '\t')) {
+                        loc->line_start = start;
+                        loc->line_end = end;
+                        size_t v = q + key_len;
+                        while (v < end && (data[v] == ' ' || data[v] == '\t')) {
+                                v++;
+                        }
+                        loc->value_start = v;
+                        size_t span_end = next;
+                        if (v < end && (data[v] == '>' || data[v] == '|')) {
+                                size_t p = next;
+                                while (p < fm->close_start) {
+                                        size_t ls = p;
+                                        size_t le = 0;
+                                        size_t nx = 0;
+                                        scan_line(data, len, p, &le, &nx);
+                                        if (ls < le && data[ls] != ' ' && data[ls] != '\t') {
+                                                break;
+                                        }
+                                        span_end = nx;
+                                        p = nx;
+                                        if (nx <= ls) {
+                                                break;
+                                        }
+                                }
+                        }
+                        loc->span_end = span_end;
+                        loc->has_desc = TRUE;
+                        return TRUE;
+                }
+                if (next <= start) {
+                        break;
+                }
+                pos = next;
+        }
+        return FALSE;
+}
+
+static void append_flat_char(wchar_t *out, size_t cap, size_t *pos, int *pending_space, wchar_t c) {
+        if (c <= L' ') {
+                if (*pos > 0) {
+                        *pending_space = 1;
+                }
+                return;
+        }
+        if (*pending_space && *pos + 1 < cap) {
+                out[(*pos)++] = L' ';
+        }
+        *pending_space = 0;
+        if (*pos + 1 < cap) {
+                out[(*pos)++] = c;
+        }
+}
+
+static int hex_val(wchar_t c) {
+        if (c >= L'0' && c <= L'9') {
+                return (int)(c - L'0');
+        }
+        if (c >= L'a' && c <= L'f') {
+                return (int)(c - L'a') + 10;
+        }
+        if (c >= L'A' && c <= L'F') {
+                return (int)(c - L'A') + 10;
+        }
+        return -1;
+}
+
+static void parse_description_bytes(const BYTE *value, size_t value_len, wchar_t *out, size_t cap) {
+        out[0] = 0;
+        if (value_len == 0) {
+                return;
+        }
+        wchar_t *raw = utf8_to_wide(value, value_len);
+        if (!raw) {
+                return;
+        }
+        size_t pos = 0;
+        int pending = 0;
+        wchar_t first = raw[0];
+        if (first == L'>' || first == L'|') {
+                size_t i = 0;
+                while (raw[i] && raw[i] != L'\r' && raw[i] != L'\n') {
+                        i++;
+                }
+                for (; raw[i]; i++) {
+                        append_flat_char(out, cap, &pos, &pending, raw[i]);
+                }
+        } else if (first == L'"') {
+                for (size_t i = 1; raw[i]; i++) {
+                        wchar_t c = raw[i];
+                        if (c == L'"') {
+                                break;
+                        }
+                        if (c == L'\\' && raw[i + 1]) {
+                                i++;
+                                wchar_t e = raw[i];
+                                if (e == L'u') {
+                                        int h0 = hex_val(raw[i + 1]);
+                                        int h1 = hex_val(raw[i + 2]);
+                                        int h2 = hex_val(raw[i + 3]);
+                                        int h3 = hex_val(raw[i + 4]);
+                                        if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+                                                wchar_t decoded = (wchar_t)((h0 << 12) | (h1 << 8) |
+                                                                            (h2 << 4) | h3);
+                                                append_flat_char(out, cap, &pos, &pending, decoded);
+                                                i += 4;
+                                                continue;
+                                        }
+                                }
+                                if (e == L'n') {
+                                        c = L'\n';
+                                } else if (e == L'r') {
+                                        c = L'\r';
+                                } else if (e == L't') {
+                                        c = L'\t';
+                                } else {
+                                        c = e;
+                                }
+                        }
+                        append_flat_char(out, cap, &pos, &pending, c);
+                }
+        } else if (first == L'\'') {
+                for (size_t i = 1; raw[i]; i++) {
+                        wchar_t c = raw[i];
+                        if (c == L'\'') {
+                                if (raw[i + 1] == L'\'') {
+                                        i++;
+                                } else {
+                                        break;
+                                }
+                        }
+                        append_flat_char(out, cap, &pos, &pending, c);
+                }
+        } else {
+                for (size_t i = 0; raw[i]; i++) {
+                        append_flat_char(out, cap, &pos, &pending, raw[i]);
+                }
+        }
+        out[pos] = 0;
+        free(raw);
+}
+
+static void flatten_description(wchar_t *s) {
+        size_t out = 0;
+        int pending = 0;
+        for (size_t i = 0; s[i]; i++) {
+                wchar_t c = s[i];
+                if (c <= L' ') {
+                        if (out > 0) {
+                                pending = 1;
+                        }
+                        continue;
+                }
+                if (pending) {
+                        s[out++] = L' ';
+                }
+                pending = 0;
+                s[out++] = c;
+        }
+        s[out] = 0;
+}
+
+static void read_skill_description(const wchar_t *dir, wchar_t *out, size_t cap) {
+        out[0] = 0;
+        wchar_t path[PATH_CAP];
+        if (!path_join(path, PATH_CAP, dir, SKILL_MD_NAME)) {
+                return;
+        }
+        BYTE *data = NULL;
+        DWORD len = 0;
+        if (read_all_bytes(path, &data, &len) != 0) {
+                return;
+        }
+        Frontmatter fm;
+        DescLocation loc;
+        if (find_frontmatter(data, (size_t)len, &fm) &&
+            find_description(data, (size_t)len, &fm, &loc)) {
+                size_t vlen = loc.span_end > loc.value_start ? loc.span_end - loc.value_start : 0;
+                parse_description_bytes(data + loc.value_start, vlen, out, cap);
+        }
+        free(data);
+}
+
+static BOOL yaml_plain_safe(const wchar_t *s) {
+        static const wchar_t *bad_first = L"-?:,[]{}#&*!|>'\"%@`";
+        if (!s[0]) {
+                return FALSE;
+        }
+        if (wcschr(bad_first, s[0]) != NULL) {
+                return FALSE;
+        }
+        if (s[0] >= L'0' && s[0] <= L'9') {
+                return FALSE;
+        }
+        size_t len = wcslen(s);
+        if (s[0] == L' ' || s[len - 1] == L' ' || s[len - 1] == L'\t' || s[len - 1] == L':') {
+                return FALSE;
+        }
+        if (ci_same(s, L"true") || ci_same(s, L"false") || ci_same(s, L"null") ||
+            ci_same(s, L"yes") || ci_same(s, L"no") || ci_same(s, L"on") || ci_same(s, L"off") ||
+            ci_same(s, L"~")) {
+                return FALSE;
+        }
+        for (size_t i = 0; i < len; i++) {
+                wchar_t c = s[i];
+                if (c < 0x20 || c == 0x7F) {
+                        return FALSE;
+                }
+                if (c == L':' && (i + 1 == len || s[i + 1] == L' ' || s[i + 1] == L'\t')) {
+                        return FALSE;
+                }
+                if (c == L'#' && i > 0 && (s[i - 1] == L' ' || s[i - 1] == L'\t')) {
+                        return FALSE;
+                }
+        }
+        return TRUE;
+}
+
+static char *yaml_scalar_utf8(const wchar_t *value, size_t *out_len) {
+        if (yaml_plain_safe(value)) {
+                return wide_to_utf8(value, out_len);
+        }
+        size_t len = wcslen(value);
+        wchar_t *escaped = (wchar_t *)malloc((len * 8 + 3) * sizeof(wchar_t));
+        if (!escaped) {
+                return NULL;
+        }
+        size_t pos = 0;
+        escaped[pos++] = L'"';
+        for (size_t i = 0; i < len; i++) {
+                wchar_t c = value[i];
+                if (c == L'\\' || c == L'"') {
+                        escaped[pos++] = L'\\';
+                        escaped[pos++] = c;
+                } else if (c == L'\n') {
+                        escaped[pos++] = L'\\';
+                        escaped[pos++] = L'n';
+                } else if (c == L'\r') {
+                        escaped[pos++] = L'\\';
+                        escaped[pos++] = L'r';
+                } else if (c == L'\t') {
+                        escaped[pos++] = L'\\';
+                        escaped[pos++] = L't';
+                } else if (c < 0x20 || c == 0x7F) {
+                        escaped[pos++] = L'\\';
+                        escaped[pos++] = L'u';
+                        swprintf(escaped + pos, 5, L"%04X", (unsigned)c);
+                        pos += 4;
+                } else {
+                        escaped[pos++] = c;
+                }
+        }
+        escaped[pos++] = L'"';
+        escaped[pos] = 0;
+        char *out = wide_to_utf8(escaped, out_len);
+        free(escaped);
+        return out;
+}
+
+static DWORD build_updated_skill_md(const BYTE *data, size_t len, const char *value,
+                                    size_t value_len, const wchar_t *fallback_name, BYTE **out_data,
+                                    size_t *out_len) {
+        const char *nl = "\n";
+        size_t nl_len = 1;
+        for (size_t i = 0; i + 1 < len; i++) {
+                if (data[i] == '\r' && data[i + 1] == '\n') {
+                        nl = "\r\n";
+                        nl_len = 2;
+                        break;
+                }
+        }
+        const char *desc_key = "description: ";
+        size_t desc_key_len = strlen(desc_key);
+        Frontmatter fm;
+        DescLocation loc;
+        if (find_frontmatter(data, len, &fm)) {
+                size_t prefix_end;
+                size_t suffix_start;
+                if (find_description(data, len, &fm, &loc)) {
+                        prefix_end = loc.line_start;
+                        suffix_start = loc.span_end;
+                } else {
+                        prefix_end = fm.close_start;
+                        suffix_start = fm.close_start;
+                }
+                size_t mid_len = desc_key_len + value_len + nl_len;
+                size_t new_len = prefix_end + mid_len + (len - suffix_start);
+                BYTE *buf = (BYTE *)malloc(new_len + 1);
+                if (!buf) {
+                        return ERROR_NOT_ENOUGH_MEMORY;
+                }
+                size_t p = 0;
+                if (prefix_end > 0) {
+                        memcpy(buf + p, data, prefix_end);
+                }
+                p += prefix_end;
+                memcpy(buf + p, desc_key, desc_key_len);
+                p += desc_key_len;
+                memcpy(buf + p, value, value_len);
+                p += value_len;
+                memcpy(buf + p, nl, nl_len);
+                p += nl_len;
+                if (len > suffix_start) {
+                        memcpy(buf + p, data + suffix_start, len - suffix_start);
+                }
+                p += len - suffix_start;
+                buf[p] = 0;
+                *out_data = buf;
+                *out_len = p;
+                return 0;
+        }
+        size_t bom = (len >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) ? 3 : 0;
+        const wchar_t *name = fallback_name ? fallback_name : L"";
+        size_t name_len = 0;
+        char *name_yaml = yaml_scalar_utf8(name, &name_len);
+        if (!name_yaml) {
+                return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        const char *name_key = "name: ";
+        size_t name_key_len = strlen(name_key);
+        const char *fence = "---";
+        size_t fence_len = 3;
+        size_t new_len = bom + fence_len + nl_len + name_key_len + name_len + nl_len +
+                         desc_key_len + value_len + nl_len + fence_len + nl_len + (len - bom);
+        BYTE *buf = (BYTE *)malloc(new_len + 1);
+        if (!buf) {
+                free(name_yaml);
+                return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        size_t p = 0;
+        if (bom) {
+                memcpy(buf + p, data, bom);
+                p += bom;
+        }
+        memcpy(buf + p, fence, fence_len);
+        p += fence_len;
+        memcpy(buf + p, nl, nl_len);
+        p += nl_len;
+        memcpy(buf + p, name_key, name_key_len);
+        p += name_key_len;
+        memcpy(buf + p, name_yaml, name_len);
+        p += name_len;
+        memcpy(buf + p, nl, nl_len);
+        p += nl_len;
+        memcpy(buf + p, desc_key, desc_key_len);
+        p += desc_key_len;
+        memcpy(buf + p, value, value_len);
+        p += value_len;
+        memcpy(buf + p, nl, nl_len);
+        p += nl_len;
+        memcpy(buf + p, fence, fence_len);
+        p += fence_len;
+        memcpy(buf + p, nl, nl_len);
+        p += nl_len;
+        if (len > bom) {
+                memcpy(buf + p, data + bom, len - bom);
+        }
+        p += len - bom;
+        buf[p] = 0;
+        free(name_yaml);
+        *out_data = buf;
+        *out_len = p;
+        return 0;
+}
+
+static DWORD update_skill_description(const wchar_t *dir, const wchar_t *desc,
+                                      const wchar_t *fallback_name) {
+        wchar_t path[PATH_CAP];
+        if (!path_join(path, PATH_CAP, dir, SKILL_MD_NAME)) {
+                return ERROR_BUFFER_OVERFLOW;
+        }
+        DWORD attrs = GetFileAttributesW(path);
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                return ERROR_FILE_NOT_FOUND;
+        }
+        BYTE *data = NULL;
+        DWORD len = 0;
+        DWORD err = read_all_bytes(path, &data, &len);
+        if (err != 0) {
+                return err;
+        }
+        size_t value_len = 0;
+        char *value = yaml_scalar_utf8(desc, &value_len);
+        if (!value) {
+                free(data);
+                return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        BYTE *updated = NULL;
+        size_t updated_len = 0;
+        err = build_updated_skill_md(data, (size_t)len, value, value_len, fallback_name, &updated,
+                                     &updated_len);
+        free(value);
+        free(data);
+        if (err != 0) {
+                return err;
+        }
+        SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL);
+        HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE) {
+                err = GetLastError();
+                free(updated);
+                return err;
+        }
+        DWORD written = 0;
+        BOOL ok = WriteFile(file, updated, (DWORD)updated_len, &written, NULL) &&
+                  written == (DWORD)updated_len;
+        err = ok ? 0 : GetLastError();
+        CloseHandle(file);
+        free(updated);
+        if (!ok) {
+                return err ? err : ERROR_WRITE_FAULT;
+        }
+        return 0;
+}
 
 static void set_font(HWND ctl) {
         if (ctl && g_font) {
@@ -231,25 +809,48 @@ static void show_conflict(HWND owner, const wchar_t *message, const wchar_t *fol
         }
 }
 
-static INT_PTR CALLBACK RenameDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+static INT_PTR CALLBACK EditDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
         case WM_INITDIALOG: {
-                RenameDialogState *st = (RenameDialogState *)lp;
+                EditDialogState *st = (EditDialogState *)lp;
                 SetWindowLongPtrW(dlg, DWLP_USER, (LONG_PTR)st);
                 RECT rc;
                 GetClientRect(dlg, &rc);
                 int pad = S(12);
                 int gap = S(8);
+                int labelH = S(16);
+                int editH = S(24);
                 int btnH = S(26);
                 int btnW = S(76);
-                int editH = S(24);
-                HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT",
-                                            st && st->initial ? st->initial : L"",
-                                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                                            pad, pad, rc.right - 2 * pad, editH, dlg,
-                                            (HMENU)(INT_PTR)IDC_RENAME_EDIT, g_inst, NULL);
-                set_font(edit);
+                int width = rc.right - 2 * pad;
+                int y = pad;
+                HWND name_label =
+                        CreateWindowExW(0, L"STATIC", L"Name", WS_CHILD | WS_VISIBLE | SS_LEFT, pad,
+                                        y, width, labelH, dlg, NULL, g_inst, NULL);
+                set_font(name_label);
+                y += labelH + S(2);
+                HWND name_edit = CreateWindowExW(
+                        WS_EX_CLIENTEDGE, L"EDIT", st && st->name ? st->name : L"",
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, pad, y, width, editH,
+                        dlg, (HMENU)(INT_PTR)IDC_EDIT_NAME, g_inst, NULL);
+                set_font(name_edit);
+                y += editH + gap;
+                HWND desc_label = CreateWindowExW(0, L"STATIC", L"Description",
+                                                  WS_CHILD | WS_VISIBLE | SS_LEFT, pad, y, width,
+                                                  labelH, dlg, NULL, g_inst, NULL);
+                set_font(desc_label);
+                y += labelH + S(2);
                 int btnY = rc.bottom - pad - btnH;
+                int descH = btnY - gap - y;
+                if (descH < S(40)) {
+                        descH = S(40);
+                }
+                HWND desc_edit = CreateWindowExW(
+                        WS_EX_CLIENTEDGE, L"EDIT", st && st->desc ? st->desc : L"",
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE |
+                                ES_AUTOVSCROLL,
+                        pad, y, width, descH, dlg, (HMENU)(INT_PTR)IDC_EDIT_DESC, g_inst, NULL);
+                set_font(desc_edit);
                 int cancelX = rc.right - pad - btnW;
                 HWND cancel = CreateWindowExW(
                         0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
@@ -260,25 +861,27 @@ static INT_PTR CALLBACK RenameDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) 
                                           (HMENU)(INT_PTR)IDOK, g_inst, NULL);
                 set_font(cancel);
                 set_font(ok);
-                SendMessageW(edit, EM_LIMITTEXT, NAME_CAP - 1, 0);
-                SendMessageW(edit, EM_SETSEL, 0, -1);
-                SetFocus(edit);
+                SendMessageW(name_edit, EM_LIMITTEXT, NAME_CAP - 1, 0);
+                SendMessageW(desc_edit, EM_LIMITTEXT, DESC_CAP - 1, 0);
+                SendMessageW(name_edit, EM_SETSEL, 0, -1);
+                SetFocus(name_edit);
                 return FALSE;
         }
         case WM_COMMAND: {
                 WORD id = LOWORD(wp);
-                if (id == IDOK) {
-                        RenameDialogState *st =
-                                (RenameDialogState *)GetWindowLongPtrW(dlg, DWLP_USER);
-                        HWND edit = GetDlgItem(dlg, IDC_RENAME_EDIT);
-                        if (st && st->buf && edit) {
-                                GetWindowTextW(edit, st->buf, (int)st->cap);
+                if (id == IDOK || id == IDCANCEL) {
+                        EditDialogState *st = (EditDialogState *)GetWindowLongPtrW(dlg, DWLP_USER);
+                        if (id == IDOK && st) {
+                                HWND name_edit = GetDlgItem(dlg, IDC_EDIT_NAME);
+                                HWND desc_edit = GetDlgItem(dlg, IDC_EDIT_DESC);
+                                if (name_edit && st->name) {
+                                        GetWindowTextW(name_edit, st->name, (int)st->name_cap);
+                                }
+                                if (desc_edit && st->desc) {
+                                        GetWindowTextW(desc_edit, st->desc, (int)st->desc_cap);
+                                }
                         }
-                        EndDialog(dlg, IDOK);
-                        return TRUE;
-                }
-                if (id == IDCANCEL) {
-                        EndDialog(dlg, IDCANCEL);
+                        EndDialog(dlg, id);
                         return TRUE;
                 }
                 break;
@@ -290,17 +893,19 @@ static INT_PTR CALLBACK RenameDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) 
         return FALSE;
 }
 
-static BOOL prompt_rename(HWND owner, wchar_t *buf, size_t cap) {
-        RenameDialogState st;
-        st.buf = buf;
-        st.cap = cap;
-        st.initial = buf;
+static BOOL prompt_edit(HWND owner, wchar_t *name, size_t name_cap, wchar_t *desc,
+                        size_t desc_cap) {
+        EditDialogState st;
+        st.name = name;
+        st.name_cap = name_cap;
+        st.desc = desc;
+        st.desc_cap = desc_cap;
         DialogTemplateBuffer tpl;
         build_dialog_template(tpl.bytes,
                               WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER,
-                              WS_EX_DLGMODALFRAME, 240, 64, L"Rename");
+                              WS_EX_DLGMODALFRAME, 260, 130, L"Edit");
         INT_PTR result = DialogBoxIndirectParamW(g_inst, (LPCDLGTEMPLATEW)tpl.bytes, owner,
-                                                 RenameDlgProc, (LPARAM)&st);
+                                                 EditDlgProc, (LPARAM)&st);
         return result == IDOK;
 }
 
@@ -494,11 +1099,13 @@ static DWORD make_staging_path(const wchar_t *dst, wchar_t *out, size_t cap) {
 }
 
 /*
- * Copy source to a staging folder, move the staging folder into place, then
- * delete the source. The source stays untouched until a full copy exists.
+ * Copy source to a staging folder, apply any description edit to the copy,
+ * move the staging folder into place, then delete the source. The source
+ * stays untouched until a full copy exists.
  */
-static DWORD move_dir_safe(const wchar_t *src, const wchar_t *dst) {
-        BOOL case_only = path_same(src, dst);
+static DWORD move_dir_safe(const wchar_t *src, const wchar_t *dst, const wchar_t *new_desc,
+                           const wchar_t *name_for_frontmatter) {
+        BOOL same_path = path_same(src, dst);
         wchar_t staging[PATH_CAP];
         DWORD err = make_staging_path(dst, staging, PATH_CAP);
         if (err != 0) {
@@ -509,7 +1116,14 @@ static DWORD move_dir_safe(const wchar_t *src, const wchar_t *dst) {
                 delete_tree(staging);
                 return err;
         }
-        if (!case_only) {
+        if (new_desc != NULL) {
+                err = update_skill_description(staging, new_desc, name_for_frontmatter);
+                if (err != 0) {
+                        delete_tree(staging);
+                        return err;
+                }
+        }
+        if (!same_path) {
                 if (!MoveFileExW(staging, dst, 0)) {
                         err = GetLastError();
                         delete_tree(staging);
@@ -605,6 +1219,11 @@ static void load_side(int side) {
                 wcsncpy(it->disk_name, fd.cFileName, NAME_CAP - 1);
                 it->disk_name[NAME_CAP - 1] = 0;
                 wcscpy(it->name, it->disk_name);
+                wchar_t skill_path[PATH_CAP];
+                if (path_join(skill_path, PATH_CAP, g_dir[side], it->disk_name)) {
+                        read_skill_description(skill_path, it->disk_desc, DESC_CAP);
+                        wcscpy(it->desc, it->disk_desc);
+                }
                 it->disk_side = side;
                 it->ui_side = side;
         } while (FindNextFileW(find, &fd));
@@ -614,7 +1233,8 @@ static void load_side(int side) {
 static BOOL has_pending(void) {
         for (size_t i = 0; i < g_count; i++) {
                 if (g_items[i].ui_side != g_items[i].disk_side ||
-                    wcscmp(g_items[i].name, g_items[i].disk_name) != 0) {
+                    wcscmp(g_items[i].name, g_items[i].disk_name) != 0 ||
+                    wcscmp(g_items[i].desc, g_items[i].disk_desc) != 0) {
                         return TRUE;
                 }
         }
@@ -745,57 +1365,72 @@ static BOOL valid_skill_name(const wchar_t *name) {
         return TRUE;
 }
 
-static void rename_item(size_t idx) {
+static void edit_item(size_t idx) {
         if (idx >= g_count) {
                 return;
         }
         wchar_t new_name[NAME_CAP];
+        wchar_t new_desc[DESC_CAP];
         wcscpy(new_name, g_items[idx].name);
-        if (!prompt_rename(g_hwnd, new_name, NAME_CAP)) {
+        wcscpy(new_desc, g_items[idx].desc);
+        if (!prompt_edit(g_hwnd, new_name, NAME_CAP, new_desc, DESC_CAP)) {
                 return;
         }
+        flatten_description(new_desc);
         Skill *it = &g_items[idx];
-        if (wcscmp(new_name, it->name) == 0) {
+        BOOL name_changed = wcscmp(new_name, it->name) != 0;
+        BOOL desc_changed = wcscmp(new_desc, it->desc) != 0;
+        if (!name_changed && !desc_changed) {
                 return;
         }
-        if (!valid_skill_name(new_name)) {
-                show_error(g_hwnd, L"Invalid name.");
-                return;
-        }
-        for (size_t j = 0; j < g_count; j++) {
-                if (j == idx) {
-                        continue;
+        if (name_changed) {
+                if (!valid_skill_name(new_name)) {
+                        show_error(g_hwnd, L"Invalid name.");
+                        return;
                 }
-                if (g_items[j].ui_side == it->ui_side && ci_same(g_items[j].name, new_name)) {
-                        show_error(g_hwnd, L"A skill with this name already exists.");
+                for (size_t j = 0; j < g_count; j++) {
+                        if (j == idx) {
+                                continue;
+                        }
+                        if (g_items[j].ui_side == it->ui_side &&
+                            ci_same(g_items[j].name, new_name)) {
+                                show_error(g_hwnd, L"A skill with this name already exists.");
+                                return;
+                        }
+                }
+                wchar_t target[PATH_CAP];
+                if (!path_join(target, PATH_CAP, g_dir[it->ui_side], new_name)) {
+                        show_error(g_hwnd, L"Path is too long.");
+                        return;
+                }
+                if (path_exists(target)) {
+                        wchar_t self_path[PATH_CAP];
+                        BOOL is_self = path_join(self_path, PATH_CAP, g_dir[it->disk_side],
+                                                 it->disk_name) &&
+                                       path_same(target, self_path);
+                        if (!is_self) {
+                                show_error(g_hwnd, L"A skill with this name already exists.");
+                                return;
+                        }
+                }
+                int opposite = it->ui_side == SIDE_ENABLED ? SIDE_DISABLED : SIDE_ENABLED;
+                if (name_in_side_memory(opposite, new_name, idx) ||
+                    disk_conflict_in_side(it, opposite, new_name)) {
+                        wchar_t msg[512];
+                        swprintf(msg, 512, L"\"%ls\" already exists in the other folder.",
+                                 new_name);
+                        show_conflict(g_hwnd, msg, g_dir[opposite]);
                         return;
                 }
         }
-        wchar_t target[PATH_CAP];
-        if (!path_join(target, PATH_CAP, g_dir[it->ui_side], new_name)) {
-                show_error(g_hwnd, L"Path is too long.");
-                return;
+        if (name_changed) {
+                wcsncpy(it->name, new_name, NAME_CAP - 1);
+                it->name[NAME_CAP - 1] = 0;
         }
-        if (path_exists(target)) {
-                wchar_t self_path[PATH_CAP];
-                BOOL is_self =
-                        path_join(self_path, PATH_CAP, g_dir[it->disk_side], it->disk_name) &&
-                        path_same(target, self_path);
-                if (!is_self) {
-                        show_error(g_hwnd, L"A skill with this name already exists.");
-                        return;
-                }
+        if (desc_changed) {
+                wcsncpy(it->desc, new_desc, DESC_CAP - 1);
+                it->desc[DESC_CAP - 1] = 0;
         }
-        int opposite = it->ui_side == SIDE_ENABLED ? SIDE_DISABLED : SIDE_ENABLED;
-        if (name_in_side_memory(opposite, new_name, idx) ||
-            disk_conflict_in_side(it, opposite, new_name)) {
-                wchar_t msg[512];
-                swprintf(msg, 512, L"\"%ls\" already exists in the other folder.", new_name);
-                show_conflict(g_hwnd, msg, g_dir[opposite]);
-                return;
-        }
-        wcsncpy(it->name, new_name, NAME_CAP - 1);
-        it->name[NAME_CAP - 1] = 0;
         rebuild_lists();
         update_buttons();
 }
@@ -805,7 +1440,8 @@ static void apply_changes(void) {
                 Skill *it = &g_items[i];
                 BOOL moved = it->ui_side != it->disk_side;
                 BOOL renamed = wcscmp(it->name, it->disk_name) != 0;
-                if (!moved && !renamed) {
+                BOOL desc_changed = wcscmp(it->desc, it->disk_desc) != 0;
+                if (!moved && !renamed && !desc_changed) {
                         continue;
                 }
                 wchar_t src[PATH_CAP];
@@ -821,6 +1457,16 @@ static void apply_changes(void) {
                         show_error(g_hwnd, msg);
                         continue;
                 }
+                if (desc_changed) {
+                        wchar_t md[PATH_CAP];
+                        if (!path_join(md, PATH_CAP, src, SKILL_MD_NAME) || !path_exists(md)) {
+                                wchar_t msg[512];
+                                swprintf(msg, 512, L"\"SKILL.md\" was not found in \"%ls\".",
+                                         it->disk_name);
+                                show_error(g_hwnd, msg);
+                                continue;
+                        }
+                }
                 BOOL same_path = path_same(src, dst);
                 if (!same_path && path_exists(dst)) {
                         wchar_t msg[512];
@@ -833,10 +1479,10 @@ static void apply_changes(void) {
                         show_error(g_hwnd, L"Failed to create folder.");
                         continue;
                 }
-                DWORD err = move_dir_safe(src, dst);
+                DWORD err = move_dir_safe(src, dst, desc_changed ? it->desc : NULL, it->name);
                 if (err != 0) {
                         wchar_t msg[512];
-                        swprintf(msg, 512, L"Failed to move \"%ls\" (error %lu).", it->name,
+                        swprintf(msg, 512, L"Failed to apply \"%ls\" (error %lu).", it->name,
                                  (unsigned long)err);
                         show_error(g_hwnd, msg);
                 }
@@ -899,16 +1545,27 @@ static void draw_list_item(const DRAWITEMSTRUCT *dis) {
         const Skill *it = &g_items[idx];
         HGDIOBJ old = SelectObject(dis->hDC, g_font);
         SetBkMode(dis->hDC, TRANSPARENT);
-        SetTextColor(dis->hDC, GetSysColor(COLOR_WINDOWTEXT));
         RECT nameRc = dis->rcItem;
         nameRc.left += S(12);
         nameRc.right -= S(64);
+        nameRc.top += S(4);
+        nameRc.bottom = nameRc.top + S(17);
+        SetTextColor(dis->hDC, GetSysColor(COLOR_WINDOWTEXT));
         DrawTextW(dis->hDC, it->name, -1, &nameRc,
+                  DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+        RECT descRc = dis->rcItem;
+        descRc.left += S(12);
+        descRc.right -= S(64);
+        descRc.top = nameRc.bottom + S(1);
+        descRc.bottom = descRc.top + S(15);
+        SetTextColor(dis->hDC, GetSysColor(COLOR_GRAYTEXT));
+        DrawTextW(dis->hDC, it->desc[0] ? it->desc : L"No description", -1, &descRc,
                   DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
         int box = S(16);
         RECT boxRc;
         boxRc.left = dis->rcItem.right - S(42);
-        boxRc.top = dis->rcItem.top + (dis->rcItem.bottom - dis->rcItem.top - box) / 2;
+        int name_center = dis->rcItem.top + S(4) + S(17) / 2;
+        boxRc.top = name_center - box / 2;
         boxRc.right = boxRc.left + box;
         boxRc.bottom = boxRc.top + box;
         if (g_button_theme) {
@@ -961,6 +1618,9 @@ static RECT checkbox_rect(const RECT *item) {
 }
 
 static BOOL hit_name(HWND list, const wchar_t *name, const RECT *item, POINT pt) {
+        if (pt.y > item->top + S(22)) {
+                return FALSE;
+        }
         HDC dc = GetDC(list);
         if (!dc) {
                 return FALSE;
@@ -1015,7 +1675,7 @@ static LRESULT CALLBACK ListSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                         return 0;
                 }
                 if (hit_name(hwnd, g_items[idx].name, &rc, pt)) {
-                        rename_item((size_t)idx);
+                        edit_item((size_t)idx);
                 } else {
                         open_item_folder((size_t)idx);
                 }
